@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# proxybox — лёгкая песочница: любой процесс внутри ходит в сеть ТОЛЬКО через заданный прокси.
+# Устройство: network namespace + veth + tun(sing-box внутри ns) -> upstream socks5/http.
+# Изоляции ФС по умолчанию нет (приложения видят хост), есть флаг -b для bwrap.
+set -euo pipefail
+
+NS=pxbox
+HPX=pxh0
+NPX=pxn0
+HOST_IP=10.214.0.1
+NS_IP=10.214.0.2
+TUN_ADDR=172.19.0.1/30
+GW_PORT=17890
+STATE=/run/proxybox
+CFG=$STATE/ns.json
+GWCFG=$STATE/gw.json
+UPFILE=$STATE/upstream
+LOG=$STATE/singbox.log
+GWLOG=$STATE/gateway.log
+PID=$STATE/singbox.pid
+GWPID=$STATE/gateway.pid
+UDP=reject
+
+die() { echo "proxybox: $*" >&2; exit 1; }
+pid_of() { pgrep -f "sing-box run -c $1" | head -1; }   # setsid форкается, $! врёт
+json_str() { printf '%s' "$1" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))'; }
+
+parse_upstream() {
+  local u=$1 rest
+  PROTO=${u%%://*}; rest=${u#*://}
+  PUSER=; PPASS=
+  if [[ $rest == *@* ]]; then local up=${rest%@*}; rest=${rest##*@}; PUSER=${up%%:*}; PPASS=${up#*:}; fi
+  PHOST=${rest%%:*}; PPORT=${rest##*:}
+  case $PROTO in socks5|socks5h|socks|http|https) ;; *) die "схема '$PROTO' не поддерживается (socks5:// или http://)" ;; esac
+  [[ -n $PHOST && $PPORT =~ ^[0-9]+$ ]] || die "апстрим должен быть scheme://[user:pass@]host:port"
+}
+
+outbound_json() { # $1 host $2 port $3 tag
+  local type=socks ver=''
+  case $PROTO in http|https) type=http ;; *) type=socks; ver=',"version":"5"' ;; esac
+  local auth=''
+  [[ -n ${PUSER:-} ]] && auth=",\"username\":$(json_str "$PUSER"),\"password\":$(json_str "${PPASS:-}")"
+  printf '{"type":"%s","tag":"%s","server":"%s","server_port":%s%s%s}' "$type" "$3" "$1" "$2" "$auth" "$ver"
+}
+
+ensure_net() {
+  ip netns list | awk '{print $1}' | grep -qx "$NS" || ip netns add "$NS"
+  if ! ip link show "$HPX" >/dev/null 2>&1; then
+    ip link add "$HPX" type veth peer name "$NPX"
+    ip link set "$NPX" netns "$NS"
+    ip addr add "$HOST_IP/30" dev "$HPX"
+    ip link set "$HPX" up
+    ip -n "$NS" addr add "$NS_IP/30" dev "$NPX"
+    ip -n "$NS" link set "$NPX" up
+    ip -n "$NS" link set lo up
+    ip -n "$NS" route add default via "$HOST_IP"
+    ip netns exec "$NS" sysctl -qw net.ipv6.conf.all.disable_ipv6=1 2>/dev/null || true
+  fi
+  ip netns exec "$NS" sysctl -qw net.ipv6.conf.all.disable_ipv6=1 2>/dev/null || true
+  sysctl -qw net.ipv4.conf."$HPX".rp_filter=0
+  mkdir -p /etc/netns/"$NS"
+  printf 'nameserver 1.1.1.1\noptions timeout:2 attempts:2\n' > /etc/netns/"$NS"/resolv.conf
+  # охрана: из ns наружу можно ТОЛЬКО к апстриму, даже если sing-box упал
+  nft list table ip proxyguard >/dev/null 2>&1 || nft add table ip proxyguard
+  nft list set ip proxyguard egress >/dev/null 2>&1 || nft add set ip proxyguard egress '{ type ipv4_addr; }'
+  if ! nft list chain ip proxyguard warden >/dev/null 2>&1; then
+    nft add chain ip proxyguard warden '{ type filter hook forward priority -10; policy accept; }'
+    nft add rule ip proxyguard warden ct state established,related accept
+    nft add rule ip proxyguard warden iifname "$HPX" ip daddr @egress accept
+    nft add rule ip proxyguard warden iifname "$HPX" counter drop
+  fi
+  nft list table ip proxynat >/dev/null 2>&1 || {
+    nft add table ip proxynat
+    nft add chain ip proxynat post '{ type nat hook postrouting priority srcnat; policy accept; }'
+    nft add rule ip proxynat post ip saddr 10.214.0.0/30 oifname "$(ip route show default | awk '/default/{print $5; exit}')" masquerade
+  }
+  ufw status 2>/dev/null | grep -q "^$GW_PORT/tcp.*pxh0" || true
+  ufw route allow in on "$HPX" out on "$(ip route show default | awk '/default/{print $5; exit}')" >/dev/null 2>&1 || true
+}
+
+start_gateway() { # локальный апстрим (127.0.0.1) недоступен из ns — поднимаем мост на veth
+  [[ -n $(pid_of "$GWCFG") ]] && return 0
+  local port=${PPORT}
+  ufw allow in on "$HPX" to "$HOST_IP" port "$GW_PORT" proto tcp >/dev/null 2>&1 || true
+  cat > "$GWCFG" <<EOF
+{
+  "log": { "level": "warn", "timestamp": true },
+  "inbounds": [ { "type": "mixed", "tag": "gw", "listen": "$HOST_IP", "listen_port": $GW_PORT } ],
+  "outbounds": [ $(outbound_json "$PHOST" "$port" up) ]
+}
+EOF
+  sing-box check -c "$GWCFG" >/dev/null || die "кривой конфиг моста: $GWCFG"
+  setsid sing-box run -c "$GWCFG" >>"$GWLOG" 2>&1 &
+  for _ in $(seq 1 30); do ss -lnt 2>/dev/null | grep -q ":$GW_PORT " && { pid_of "$GWCFG" > "$GWPID" || true; return 0; }; sleep 0.2; done
+  die "мост не поднялся, смотри $GWLOG"
+}
+
+write_config() {
+  local server=$PHOST port=$PPORT
+  case $PHOST in 127.0.0.1|localhost|::1) start_gateway; server=$HOST_IP; port=$GW_PORT ;; esac
+  # апстрим сам должен ходить мимо tun: его IP исключаем из перехвата
+  local ips ip excl=''
+  ips=$(getent ahostsv4 "$server" 2>/dev/null | awk '{print $1}' | sort -u | head -4)
+  if [[ -n $ips ]]; then
+    server=$(echo "$ips" | head -1)
+    for ip in $ips; do excl+="\"$ip/32\","; done
+    excl=${excl%,}
+  else
+    excl="\"$server/32\""
+  fi
+  mkdir -p "$STATE"
+  cat > "$CFG" <<EOF
+{
+  "log": { "level": "warn", "timestamp": true },
+  "dns": {
+    "servers": [ { "type": "https", "tag": "doh", "server": "1.1.1.1", "detour": "up" } ],
+    "final": "doh",
+    "strategy": "prefer_ipv4"
+  },
+  "inbounds": [
+    { "type": "tun", "tag": "tun-in", "address": ["$TUN_ADDR"], "mtu": 9000,
+      "auto_route": true, "strict_route": false, "stack": "system",
+      "route_exclude_address": [ $excl ] }
+  ],
+  "outbounds": [ $(outbound_json "$server" "$port" up) ],
+  "route": {
+    "rules": [ { "port": 53, "action": "hijack-dns" }, { "network": "udp", "action": "$UDP" } ],
+    "final": "up",
+    "auto_detect_interface": false,
+    "default_domain_resolver": "doh"
+  }
+}
+EOF
+  chmod 600 "$CFG" "$GWCFG" 2>/dev/null || true   # в конфигах лежит пароль апстрима
+  sing-box check -c "$CFG" >/dev/null || die "кривой конфиг sing-box: $CFG"
+}
+
+start_sb() {
+  [[ -n $(pid_of "$CFG") ]] && return 0
+  setsid ip netns exec "$NS" sing-box run -c "$CFG" >>"$LOG" 2>&1 &
+  for _ in $(seq 1 40); do ip -n "$NS" addr show tun0 >/dev/null 2>&1 && { pid_of "$CFG" > "$PID" || true; return 0; }; sleep 0.2; done
+  die "sing-box в ns не поднялся, смотри $LOG"
+}
+
+cmd_up() {
+  local up=${PROXYBOX_UPSTREAM:-} pg
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --upstream) up=$2; shift 2 ;;
+      --udp) UDP=allow; shift ;;
+      *) die "unknown arg $1" ;;
+    esac
+  done
+  mkdir -p "$STATE"
+  [[ -n $up ]] && { echo "$up" > "$UPFILE"; chmod 600 "$UPFILE"; }
+  [[ -s $UPFILE ]] || die "не задан апстрим: proxybox up --upstream socks5://host:port"
+  parse_upstream "$(cat "$UPFILE")"
+  ensure_net
+  write_config
+  # конфиг поменялся (другой апстрим) — перезапускаем, иначе работает старое
+  local hash; hash=$(md5sum "$CFG" | awk '{print $1}')
+  if [[ -f $STATE/applied && "$(cat "$STATE/applied")" != "$hash" ]]; then
+    for cfg in "$CFG" "$GWCFG"; do pg=$(pid_of "$cfg" || true); [[ -n $pg ]] && kill "$pg" 2>/dev/null || true; done
+    sleep 0.5
+  fi
+  echo "$hash" > "$STATE/applied"
+  nft flush set ip proxyguard egress 2>/dev/null || true
+  for ip in $(getent ahostsv4 "${PHOST}" 2>/dev/null | awk '{print $1}' | sort -u | head -4); do
+    ip -n "$NS" route replace "$ip/32" via "$HOST_IP"
+    nft add element ip proxyguard egress { "$ip" }
+  done
+  start_sb
+  echo "proxybox: песочница готова, всё в netns $NS идёт через $PROTO://$PHOST:$PPORT"
+}
+
+cmd_run() {
+  local fs=0
+  while [[ ${1:-} == -* ]]; do
+    case $1 in
+      -b|--fs) fs=1; shift ;;
+      --) shift; break ;;
+      *) die "unknown flag $1" ;;
+    esac
+  done
+  [[ $# -gt 0 ]] || die "usage: proxybox run [-b] -- <command...>"
+  cmd_up >/dev/null
+  local -a wrap=(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+                 HOME="${HOME:-/root}" TERM="${TERM:-xterm-256color}" LANG=C.UTF-8 TMPDIR=/tmp)
+  if (( fs )); then
+    local -a b=(bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --bind "$PWD" "$PWD"
+                --unshare-user --die-with-parent)
+    ip netns exec "$NS" "${wrap[@]}" "${b[@]}" -- "$@"
+  else
+    ip netns exec "$NS" "${wrap[@]}" "$@"
+  fi
+}
+
+cmd_ip() {
+  # без авто-подъёма: статус не должен создавать песочницу
+  ip -n "$NS" addr show tun0 >/dev/null 2>&1 || return 1
+  ip netns exec "$NS" env -i PATH=/usr/bin:/bin curl -s -m 12 https://api.ipify.org && echo
+}
+
+cmd_status() {
+  local gw=down
+  [[ -n $(pid_of "$GWCFG") ]] && gw="up (порт $GW_PORT)"
+  echo "netns:    $(ip netns list | awk '{print $1}' | grep -qx "$NS" && echo up || echo down)"
+  echo "veth:     $(ip link show "$HPX" >/dev/null 2>&1 && echo up || echo down)"
+  echo "tun в ns: $(ip -n "$NS" addr show tun0 >/dev/null 2>&1 && echo up || echo down)"
+  echo "sing-box: $(p=$(pid_of "$CFG" || true); [[ -n $p ]] && echo "pid $p" || echo down)"
+  echo "мост:     $gw"
+  [[ -s $UPFILE ]] && echo "апстрим:  $(cat "$UPFILE")"
+  echo "egress:   $(cmd_ip 2>/dev/null || echo 'нет ответа')"
+}
+
+cmd_down() {
+  local p
+  for cfg in "$CFG" "$GWCFG"; do p=$(pid_of "$cfg" || true); [[ -n $p ]] && kill "$p" 2>/dev/null || true; done
+  pkill -f "ip netns exec $NS sing-box" 2>/dev/null || true
+  rm -f "$PID" "$GWPID"
+  ip link del "$HPX" 2>/dev/null || true
+  ip netns del "$NS" 2>/dev/null || true
+  nft delete table ip proxynat 2>/dev/null || true
+  nft delete table ip proxyguard 2>/dev/null || true
+  rm -rf /etc/netns/"$NS"
+  ufw --force delete allow in on "$HPX" to "$HOST_IP" port "$GW_PORT" proto tcp >/dev/null 2>&1 || true
+  echo "proxybox: снято"
+}
+
+case ${1:-} in
+  up) shift; cmd_up "$@" ;;
+  run) shift; cmd_run "$@" ;;
+  shell) shift; cmd_run -- "${SHELL:-/bin/bash}" ;;
+  ip) shift; cmd_ip ;;
+  status) shift; cmd_status ;;
+  down) shift; cmd_down ;;
+  *) echo "usage: proxybox {up [--upstream URL] [--udp] | run [-b] -- cmd | shell | ip | status | down}" >&2; exit 2 ;;
+esac
